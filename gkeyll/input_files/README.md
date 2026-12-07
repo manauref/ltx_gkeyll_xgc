@@ -9,10 +9,12 @@ Gkeyll simulations with 863 mg of freshly evaporated Li.
 - li863mg_103955_04-ref: Adjusted sources and bcs parameters. Matches experiment, though experiment is from _03.
 
 After fixing geo (i.e. ixptfmm-nmc3):
+- li863mg_103955_04-ref-2x-adapt_src-ixptfmmain-nmc3: same as li863mg_103955_04-ref
+- li863mg_103955_04-ref-2x-adapt_src-non_ambi: 2x simulations with nonambipolar
+  adaptive sources.
 - li863mg_103955_04-ref-3x: first 3x attempt. Ran, produced turb, crashed.
 - li863mg_103955_04-ref-3x-adapt_src: Ran longer, but still crashed.
 - li863mg_103955_04-ref-3x-adapt_src-non_ambi: Each species adapts to itself. Still crashed.
-- li863mg_103955_04-ref-2x-adapt_src-non_ambi: 2x limit.
 
 Gkeyll simulations with passivated Li.
 
