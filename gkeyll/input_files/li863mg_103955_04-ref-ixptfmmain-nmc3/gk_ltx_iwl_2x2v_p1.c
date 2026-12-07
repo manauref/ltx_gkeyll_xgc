@@ -15,6 +15,10 @@
 
 #include <rt_arg_parse.h>
 
+// Ported to ixptfmmain-nmc3. Run from a directory containing LTX_103955_04.eqdsk.
+// Default: import the base frame 14 and its inverse total Jacobian.
+// Use -o analytic for a fresh analytic start; -r N restarts this branch output.
+
 // Define the context of the simulation. This is basically all the globals
 struct gk_ltx_ctx {
   int cdim, vdim; // Dimensionality.
@@ -23,7 +27,6 @@ struct gk_ltx_ctx {
 
   // Geometry and magnetic field.
   double Lz; // Domain size along magnetic field.
-  double Ly; // Periodic binormal angle alpha extent [rad].
   double z_min;
   double z_max;
   double psi_min;
@@ -43,10 +46,15 @@ struct gk_ltx_ctx {
   // Collisions.
   double nuFrac;
 
-  // Adaptive source: peak at the inner radial boundary, uniform in alpha and theta.
-  double sigma_src; // Radial Gaussian width in psi.
-  double power_src; // Integrated power per species in this toroidal sector [W].
-  double temp_src_min, temp_src_max; // Source temperature limits [J].
+  double anom_diff_D; // Anomalous particle diffusivity.
+
+  // Source parameters.
+  double n_srcOMP; // Amplitude of the OMP source
+  double x_srcOMP; // Radial location of the OMP source.
+  double Te_srcOMP; // Te for the OMP source.
+  double Ti_srcOMP; // Ti for the OMP source.
+  double sigma_srcOMP; // Radial spread of the OMP source.
+  double floor_src; // Source floor.
 
   // Grid parameters.
   int Nz;
@@ -248,6 +256,61 @@ psi_psi_N(double psi_N, double psi_lcfs, double psi_axis)
   return psi_N * (psi_lcfs - psi_axis) + psi_axis;
 }
 
+// Source profiles.
+void
+density_srcOMP(double t, const double *GKYL_RESTRICT xn, double *GKYL_RESTRICT fout, void *ctx)
+{
+  double x = xn[0], z = xn[1];
+
+  struct gk_ltx_ctx *app = ctx;
+  double n_srcOMP = app->n_srcOMP;
+  double x_srcOMP = app->x_srcOMP;
+  double sigma_srcOMP = app->sigma_srcOMP;
+  double floor_src = app->floor_src;
+
+  fout[0] = n_srcOMP * fmax(0.5 * (1.0 - tanh(-(x - x_srcOMP) / (2.0 * sigma_srcOMP))), floor_src);
+}
+
+void
+zero_func(double t, const double *GKYL_RESTRICT xn, double *GKYL_RESTRICT fout, void *ctx)
+{
+  fout[0] = 0.0;
+}
+
+void
+temp_elc_srcOMP(double t, const double *GKYL_RESTRICT xn, double *GKYL_RESTRICT fout, void *ctx)
+{
+  double x = xn[0], z = xn[1];
+
+  struct gk_ltx_ctx *app = ctx;
+  double x_srcOMP = app->x_srcOMP;
+  double sigma_srcOMP = app->sigma_srcOMP;
+  double Te_srcOMP = app->Te_srcOMP;
+
+  if (x_srcOMP - 5 * sigma_srcOMP < x) {
+    fout[0] = Te_srcOMP;
+  } else {
+    fout[0] = Te_srcOMP / 10.0;
+  }
+}
+
+void
+temp_ion_srcOMP(double t, const double *GKYL_RESTRICT xn, double *GKYL_RESTRICT fout, void *ctx)
+{
+  double x = xn[0], z = xn[1];
+
+  struct gk_ltx_ctx *app = ctx;
+  double x_srcOMP = app->x_srcOMP;
+  double sigma_srcOMP = app->sigma_srcOMP;
+  double Ti_srcOMP = app->Ti_srcOMP;
+
+  if (x_srcOMP - 5 * sigma_srcOMP < x) {
+    fout[0] = Ti_srcOMP;
+  } else {
+    fout[0] = Ti_srcOMP / 10.0;
+  }
+}
+
 // Ion initial conditions
 void
 density_init(double t, const double *GKYL_RESTRICT xn, double *GKYL_RESTRICT fout, void *ctx)
@@ -296,6 +359,45 @@ temp_init_elc(double t, const double *GKYL_RESTRICT xn, double *GKYL_RESTRICT fo
   double Te0 = app->Te0;
 
   fout[0] = 0.8 * Te0 * (1.1 - tanh((9.0 / Lx) * (psi_max - 0.646767778 * Lx - x)));
+}
+
+// Profiles used in the inner radial ghost cell.
+
+void
+density_bcx_lo(double t, const double *GKYL_RESTRICT xn, double *GKYL_RESTRICT fout, void *ctx)
+{
+  density_init(t, xn, fout, ctx);
+  fout[0] *= 0.625;
+}
+
+void
+upar_bcx_lo(double t, const double *GKYL_RESTRICT xn, double *GKYL_RESTRICT fout, void *ctx)
+{
+  upar_init(t, xn, fout, ctx);
+}
+
+void
+temp_bcx_lo_elc(double t, const double *GKYL_RESTRICT xn, double *GKYL_RESTRICT fout, void *ctx)
+{
+  temp_init_elc(t, xn, fout, ctx);
+  fout[0] *= 1.6;
+}
+
+void
+temp_bcx_lo_ion(double t, const double *GKYL_RESTRICT xn, double *GKYL_RESTRICT fout, void *ctx)
+{
+  temp_init_ion(t, xn, fout, ctx);
+  fout[0] *= 1.6;
+}
+
+void
+diffusion_D_func(double t, const double *GKYL_RESTRICT xn, double *GKYL_RESTRICT fout, void *ctx)
+{
+  double x = xn[0], z = xn[1];
+
+  struct gk_ltx_ctx *app = ctx;
+
+  fout[0] = app->anom_diff_D; // Diffusivity [m^2/s].
 }
 
 // Velocity space mappings.
@@ -352,7 +454,7 @@ create_ctx(void)
   double qi = eV; // ion charge
   double qe = -eV; // electron charge
 
-  char geqdsk_file[128] = "../../../LTX_103955_04.eqdsk";
+  char geqdsk_file[128] = "LTX_103955_04.eqdsk";
   // Get the LCFS and axis psi.
   struct gkyl_efit_inp efit_inp = {
     // psiRZ and related inputs
@@ -371,7 +473,7 @@ create_ctx(void)
   double Nx_core_frac = (5.0 / 8.0);
   int Nx_core = floor(Nx_core_frac * Nx);
   int Nx_sol = Nx - Nx_core;
-  int Nz = 16; // Parallel cells; override with -z.
+  int Nz = 16;
   int Nvpar = 12;
   int Nmu = 8;
   int poly_order = 1;
@@ -422,21 +524,24 @@ create_ctx(void)
   double Ti0 = 0.5 * Ti_max;
   double n0 = 0.5 * n_max; // [1/m^3]
 
-  double nuFrac = 1.0; // Factor multiplying collision frequency.
+  double nuFrac = 1.0;
+  // With no self_nu/cross_nu callbacks, the app computes evolving collision rates.
+
+  double anom_diff_D = 4.0; // Anomalous particle diffusivity [m^2/s].
 
   double vte = sqrt(Te0 / me), vti = sqrt(Ti0 / mi); // Thermal speeds.
 
-  // Whole-machine heating: 180 kW total, equally split between electrons and ions.
-  // The normalized source shape integrates to one over the simulated physical volume.
-  double toroidal_factor = 1.0 / (2.0 * M_PI);
-  double power_src = 0.5 * 180.0e3 * toroidal_factor;
-  double sigma_src = 0.2 * Lx_core; // Two radial cells on the reference grid.
-  double temp_src_min = 1.0 * eV;
-  double temp_src_max = 2.0 * Ti0;
-  printf(
-    "Adaptive source: sector fraction = %.9g, power per species = %.9g W\n", toroidal_fraction,
-    power_src
-  );
+  // Source parameters
+  double n_LCFS = 0.3e19;
+  double Lc_LCFS = 6.0; // Approx. connection length just outside LCFS at OMP.
+  double Te_LCFS = 210.0 * eV;
+  double cs_LCFS = sqrt(Te_LCFS / mi);
+  double n_srcOMP = n_LCFS * cs_LCFS / Lc_LCFS;
+  double x_srcOMP = psi_max - 0.15 * Lx;
+  double Te_srcOMP = Te_max;
+  double Ti_srcOMP = Ti_max;
+  double sigma_srcOMP = 0.03 * Lx;
+  double floor_src = 1e-2;
 
   // Physical velocity space limits
   double vpar_max_elc = 5. * vte;
@@ -484,10 +589,14 @@ create_ctx(void)
 
     .nuFrac = nuFrac,
 
-    .sigma_src = sigma_src,
-    .power_src = power_src,
-    .temp_src_min = temp_src_min,
-    .temp_src_max = temp_src_max,
+    .anom_diff_D = anom_diff_D,
+
+    .n_srcOMP = n_srcOMP,
+    .Te_srcOMP = Te_srcOMP,
+    .Ti_srcOMP = Ti_srcOMP,
+    .x_srcOMP = x_srcOMP,
+    .sigma_srcOMP = sigma_srcOMP,
+    .floor_src = floor_src,
 
     .Nz = Nz,
     .Nvpar = Nvpar,
@@ -524,6 +633,42 @@ create_ctx(void)
   return ctx;
 }
 
+/**
+ * Check donor dimensions, resolution, extents, and component storage before import.
+ *
+ * @param path Donor Gkeyll file path.
+ * @param ndim Expected number of dimensions.
+ * @param cells Expected cell counts.
+ * @param lower Expected lower bounds.
+ * @param upper Expected upper bounds.
+ * @param ncomp Expected number of double components per cell.
+ * @return True if the header matches the requested grid.
+ */
+static bool
+check_donor_grid(
+  const char *path, int ndim, const int *cells, const double *lower, const double *upper, int ncomp
+)
+{
+  struct gkyl_rect_grid grid;
+  struct gkyl_array_header_info header = {0};
+  enum gkyl_array_rio_status status = gkyl_grid_sub_array_header_read(&grid, &header, path);
+  bool valid = status == GKYL_ARRAY_RIO_SUCCESS;
+  if (valid) {
+    valid = grid.ndim == ndim && header.etype == GKYL_DOUBLE &&
+            header.esznc == ncomp * sizeof(double);
+    for (int d = 0; valid && d < ndim; d++) {
+      double tol = 1e-10 * (upper[d] - lower[d]);
+      valid = grid.cells[d] == cells[d] && fabs(grid.lower[d] - lower[d]) <= tol &&
+              fabs(grid.upper[d] - upper[d]) <= tol;
+    }
+  }
+  gkyl_array_header_info_release(&header);
+  if (!valid) {
+    fprintf(stderr, "Donor header/grid does not match this input: %s\n", path);
+  }
+  return valid;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -540,15 +685,34 @@ main(int argc, char **argv)
     gkyl_mem_debug_set(true);
   }
 
+  bool analytic_start = strcmp(app_args.opt_args, "analytic") == 0;
   int exit_code = EXIT_FAILURE;
-  if (app_args.cuts[0] != 1 || app_args.cuts[1] != 1 || app_args.cuts[2] < 1) {
-    fprintf(stderr, "Use parallel decomposition only (-e N).\n");
+  if (app_args.opt_args[0] && !analytic_start) {
+    fprintf(stderr, "Only -o analytic is supported. Omit -o to import base frame 14.\n");
     goto finalize;
+  }
+  if (app_args.basis_type != GKYL_BASIS_MODAL_SERENDIPITY || app_args.cuts[0] != 1 ||
+      app_args.cuts[1] < 1) {
+    fprintf(stderr, "Use the serendipity basis and parallel decomposition only (-d N).\n");
+    goto finalize;
+  }
+  const char *required_files[] = {
+    "LTX_103955_04.eqdsk", "li863mg_103955_04-base-elc_14.gkyl",
+    "li863mg_103955_04-base-ion_14.gkyl", "li863mg_103955_04-base-jacobtot_inv.gkyl"
+  };
+  int num_required = analytic_start || app_args.is_restart ? 1 : 4;
+  for (int i = 0; i < num_required; i++) {
+    FILE *input = fopen(required_files[i], "rb");
+    if (!input) {
+      fprintf(stderr, "Required input is missing or unreadable: %s\n", required_files[i]);
+      goto finalize;
+    }
+    fclose(input);
   }
 
   struct gk_ltx_ctx ctx = create_ctx(); // Context for init functions.
 
-  int cells_x[GKYL_MAX_CDIM], cells_v[GKYL_MAX_VDIM];
+  int cells_x[2], cells_v[2];
   for (int d = 0; d < ctx.cdim; d++) {
     cells_x[d] = APP_ARGS_CHOOSE(app_args.xcells[d], ctx.cells[d]);
   }
@@ -556,45 +720,53 @@ main(int argc, char **argv)
     cells_v[d] = APP_ARGS_CHOOSE(app_args.vcells[d], ctx.cells[ctx.cdim + d]);
   }
 
-  if (cells_x[0] % 8 != 0 || cells_x[ctx.cdim-1] % app_args.cuts[ctx.cdim-1] != 0) {
+  if (cells_x[0] % 8 != 0 || cells_x[1] % app_args.cuts[1] != 0) {
     fprintf(
-      stderr, "Nx must be a multiple of 8 (LCFS alignment); Nz must divide evenly across -e N.\n"
+      stderr, "Nx must be a multiple of 8 (LCFS alignment); Nz must divide evenly across -d N.\n"
     );
     goto finalize;
+  }
+  // Old frame-14 donors use 16x16x12x8 and this same velocity mapping.
+  if (!analytic_start && !app_args.is_restart &&
+      (cells_x[0] != 16 || cells_x[1] != 16 || cells_v[0] != 12 || cells_v[1] != 8)) {
+    fprintf(stderr, "Frame-14 import requires the original 16x16x12x8 grid.\n");
+    goto finalize;
+  }
+
+  if (!analytic_start && !app_args.is_restart) {
+    int donor_cells[] = {cells_x[0], cells_x[1], cells_v[0], cells_v[1]};
+    double donor_lower[] = {ctx.psi_min, ctx.z_min, ctx.vpar_min_elc_c, ctx.mu_min_elc_c};
+    double donor_upper[] = {ctx.psi_max, ctx.z_max, ctx.vpar_max_elc_c, ctx.mu_max_elc_c};
+    struct gkyl_basis phase_basis, conf_basis;
+    gkyl_cart_modal_gkhybrid(&phase_basis, ctx.cdim, ctx.vdim);
+    gkyl_cart_modal_serendip(&conf_basis, ctx.cdim, ctx.poly_order);
+    if (!check_donor_grid(
+          required_files[1], 4, donor_cells, donor_lower, donor_upper, phase_basis.num_basis
+        ) ||
+        !check_donor_grid(
+          required_files[2], 4, donor_cells, donor_lower, donor_upper, phase_basis.num_basis
+        ) ||
+        !check_donor_grid(
+          required_files[3], 2, donor_cells, donor_lower, donor_upper, conf_basis.num_basis
+        )) {
+      goto finalize;
+    }
   }
 
   // Construct communicator for use in app.
   struct gkyl_comm *comm = gkyl_gyrokinetic_comms_new(app_args.use_mpi, app_args.use_gpu, stderr);
 
-  struct gkyl_gyrokinetic_adapt_source adapt_source_ion = {
-    .adapt_to_species = "ion",
-    .adapt_particle = true,
-    .adapt_energy = false, // Keep the prescribed power, do not add lost energy.
-    .num_boundaries = 4,
-    .dir = {0, 0, 2, 2},
-    .edge = {GKYL_LOWER_EDGE, GKYL_UPPER_EDGE, GKYL_LOWER_EDGE, GKYL_UPPER_EDGE},
-  };
-  // Use the same boundaries, but adapt the electron source to electron losses.
-  struct gkyl_gyrokinetic_adapt_source adapt_source_elc = adapt_source_ion;
-  strcpy(adapt_source_elc.adapt_to_species, "elc");
-
-  struct gkyl_gyrokinetic_projection source_projection = {
-    .proj_id = GKYL_PROJ_MAXWELLIAN_GAUSSIAN,
-    .gaussian_mean = {ctx.psi_max, 0.0, 0.0},
-    .gaussian_std_dev = {ctx.sigma_src, 0.0, 0.0},
-    .total_num_particles = 0.0, // Only replace the receiving species' net boundary loss.
-    .total_kin_energy = ctx.power_src,
-    // Constant power requires T = 2*power/(3*particle_rate) within these limits.
-    .temp_min = ctx.temp_src_min,
-    .temp_max = ctx.temp_src_max,
-    .correct_all_moms = true,
-    .iter_eps = 1e-10,
-    .max_iter = 100,
-    .use_last_converged = false,
-    .f_floor = 0.0,
-  };
-
   // Electrons.
+  struct gkyl_gyrokinetic_projection elc_bcx_lo = {
+    .proj_id = GKYL_PROJ_MAXWELLIAN_PRIM,
+    .ctx_density = &ctx,
+    .density = density_bcx_lo,
+    .ctx_upar = &ctx,
+    .upar = upar_bcx_lo,
+    .ctx_temp = &ctx,
+    .temp = temp_bcx_lo_elc,
+  };
+
   struct gkyl_gyrokinetic_species elc = {
     .name = "elc",
     .charge = ctx.qe,
@@ -608,15 +780,12 @@ main(int argc, char **argv)
 
     .polarization_density = ctx.n0,
 
-    .projection = {
-      .proj_id = GKYL_PROJ_MAXWELLIAN_PRIM,
-      .ctx_density = &ctx,
-      .density = density_init,
-      .ctx_upar = &ctx,
-      .upar = upar_init,
-      .ctx_temp = &ctx,
-      .temp = temp_init_elc,
-    },
+    .init_from_file =
+      {
+        .type = GKYL_IC_IMPORT_F,
+        .file_name = "./li863mg_103955_04-base-elc_14.gkyl",
+        .jacobtot_inv_file_name = "li863mg_103955_04-base-jacobtot_inv.gkyl",
+      },
 
     .collisionless = {.type = GKYL_GK_COLLISIONLESS_ES},
 
@@ -630,17 +799,31 @@ main(int argc, char **argv)
         .temp_ref = ctx.Te0,
       },
 
+    .anomalous_diffusion =
+      {
+        .anomalous_diff_id = GKYL_GK_ANOMALOUS_DIFF_D,
+        .D_profile = diffusion_D_func,
+        .D_profile_ctx = &ctx,
+      },
+
     .source =
       {
         .source_id = GKYL_PROJ_SOURCE,
         .num_sources = 1,
-        .num_adapt_sources = 1,
-        .adapt = {adapt_source_elc},
-        .projection = {source_projection},
+        .projection[0] =
+          {
+            .proj_id = GKYL_PROJ_MAXWELLIAN_PRIM,
+            .ctx_density = &ctx,
+            .ctx_upar = &ctx,
+            .ctx_temp = &ctx,
+            .density = density_srcOMP,
+            .upar = zero_func,
+            .temp = temp_elc_srcOMP,
+          },
         .diagnostics =
           {
             .num_diag_moments = 1,
-            .diag_moments = {GKYL_F_MOMENT_M0M1M2},
+            .diag_moments = {GKYL_F_MOMENT_MAXWELLIAN},
             .num_integrated_diag_moments = 1,
             .integrated_diag_moments = {GKYL_F_MOMENT_M0M1M2},
           },
@@ -648,18 +831,31 @@ main(int argc, char **argv)
 
     .bcs =
       {{.dir = 0, .edge = GKYL_LOWER_EDGE, .type = GKYL_BC_GK_SPECIES_ABSORB},
-       {.dir = 0, .edge = GKYL_UPPER_EDGE, .type = GKYL_BC_GK_SPECIES_ABSORB},
+       {
+         .dir = 0,
+         .edge = GKYL_UPPER_EDGE,
+         .type = GKYL_BC_GK_SPECIES_FIXED_FUNC,
+         .projection = elc_bcx_lo,
+       },
        {.dir = 1, .edge = GKYL_LOWER_EDGE, .type = GKYL_BC_GK_SPECIES_SHEATH_CONDUCTING},
        {.dir = 1, .edge = GKYL_UPPER_EDGE, .type = GKYL_BC_GK_SPECIES_SHEATH_CONDUCTING}},
 
-    .boundary_flux_diagnostics =
-      {.num_integrated_diag_moments = 1, .integrated_diag_moments = {GKYL_F_MOMENT_M0M1M2}},
     .num_diag_moments = 4,
     .diag_moments =
       {GKYL_F_MOMENT_M1, GKYL_F_MOMENT_M2PAR, GKYL_F_MOMENT_M2PERP, GKYL_F_MOMENT_BIMAXWELLIAN},
   };
 
   // Ions.
+  struct gkyl_gyrokinetic_projection ion_bcx_lo = {
+    .proj_id = GKYL_PROJ_MAXWELLIAN_PRIM,
+    .ctx_density = &ctx,
+    .density = density_bcx_lo,
+    .ctx_upar = &ctx,
+    .upar = upar_bcx_lo,
+    .ctx_temp = &ctx,
+    .temp = temp_bcx_lo_ion,
+  };
+
   struct gkyl_gyrokinetic_species ion = {
     .name = "ion",
     .charge = ctx.qi,
@@ -673,15 +869,12 @@ main(int argc, char **argv)
 
     .polarization_density = ctx.n0,
 
-    .projection = {
-      .proj_id = GKYL_PROJ_MAXWELLIAN_PRIM,
-      .ctx_density = &ctx,
-      .density = density_init,
-      .ctx_upar = &ctx,
-      .upar = upar_init,
-      .ctx_temp = &ctx,
-      .temp = temp_init_ion,
-    },
+    .init_from_file =
+      {
+        .type = GKYL_IC_IMPORT_F,
+        .file_name = "./li863mg_103955_04-base-ion_14.gkyl",
+        .jacobtot_inv_file_name = "li863mg_103955_04-base-jacobtot_inv.gkyl",
+      },
 
     .collisionless = {.type = GKYL_GK_COLLISIONLESS_ES},
 
@@ -695,17 +888,31 @@ main(int argc, char **argv)
         .temp_ref = ctx.Ti0,
       },
 
+    .anomalous_diffusion =
+      {
+        .anomalous_diff_id = GKYL_GK_ANOMALOUS_DIFF_D,
+        .D_profile = diffusion_D_func,
+        .D_profile_ctx = &ctx,
+      },
+
     .source =
       {
         .source_id = GKYL_PROJ_SOURCE,
         .num_sources = 1,
-        .num_adapt_sources = 1,
-        .adapt = {adapt_source_ion},
-        .projection = {source_projection},
+        .projection[0] =
+          {
+            .proj_id = GKYL_PROJ_MAXWELLIAN_PRIM,
+            .ctx_density = &ctx,
+            .ctx_upar = &ctx,
+            .ctx_temp = &ctx,
+            .density = density_srcOMP,
+            .upar = zero_func,
+            .temp = temp_ion_srcOMP,
+          },
         .diagnostics =
           {
             .num_diag_moments = 1,
-            .diag_moments = {GKYL_F_MOMENT_M0M1M2},
+            .diag_moments = {GKYL_F_MOMENT_MAXWELLIAN},
             .num_integrated_diag_moments = 1,
             .integrated_diag_moments = {GKYL_F_MOMENT_M0M1M2},
           },
@@ -713,23 +920,43 @@ main(int argc, char **argv)
 
     .bcs =
       {{.dir = 0, .edge = GKYL_LOWER_EDGE, .type = GKYL_BC_GK_SPECIES_ABSORB},
-       {.dir = 0, .edge = GKYL_UPPER_EDGE, .type = GKYL_BC_GK_SPECIES_ABSORB},
+       {
+         .dir = 0,
+         .edge = GKYL_UPPER_EDGE,
+         .type = GKYL_BC_GK_SPECIES_FIXED_FUNC,
+         .projection = ion_bcx_lo,
+       },
        {.dir = 1, .edge = GKYL_LOWER_EDGE, .type = GKYL_BC_GK_SPECIES_SHEATH_CONDUCTING},
        {.dir = 1, .edge = GKYL_UPPER_EDGE, .type = GKYL_BC_GK_SPECIES_SHEATH_CONDUCTING}},
 
-    .boundary_flux_diagnostics =
-      {.num_integrated_diag_moments = 1, .integrated_diag_moments = {GKYL_F_MOMENT_M0M1M2}},
     .num_diag_moments = 4,
     .diag_moments =
       {GKYL_F_MOMENT_M1, GKYL_F_MOMENT_M2PAR, GKYL_F_MOMENT_M2PERP, GKYL_F_MOMENT_BIMAXWELLIAN},
   };
+
+  // Restart reads this branch's output after app construction; it must not load old donors.
+  if (analytic_start || app_args.is_restart) {
+    elc.init_from_file.type = GKYL_IC_IMPORT_NONE;
+    ion.init_from_file.type = GKYL_IC_IMPORT_NONE;
+    elc.projection = (struct gkyl_gyrokinetic_projection){
+      .proj_id = GKYL_PROJ_MAXWELLIAN_PRIM,
+      .ctx_density = &ctx,
+      .density = density_init,
+      .ctx_upar = &ctx,
+      .upar = upar_init,
+      .ctx_temp = &ctx,
+      .temp = temp_init_elc,
+    };
+    ion.projection = elc.projection;
+    ion.projection.temp = temp_init_ion;
+  }
 
   // Field.
   struct gkyl_gyrokinetic_field field = {
     .gkfield_id = GKYL_GK_FIELD_ES,
     .poisson_bcs =
       {{.dir = 0, .edge = GKYL_LOWER_EDGE, .type = GKYL_BC_GK_FIELD_DIRICHLET, .value = {0.0}},
-       {.dir = 0, .edge = GKYL_UPPER_EDGE, .type = GKYL_BC_GK_FIELD_DIRICHLET, .value = {0.0}},}
+       {.dir = 0, .edge = GKYL_UPPER_EDGE, .type = GKYL_BC_GK_FIELD_DIRICHLET, .value = {0.0}}},
   };
 
   struct gkyl_efit_inp efit_inp = {
@@ -777,10 +1004,12 @@ main(int argc, char **argv)
 
   // GK app
   struct gkyl_gk app_inp = {
+    .name = "gk_ltx_iwl_2x2v_p1",
+
     .cdim = ctx.cdim,
     .lower = {ctx.psi_min, ctx.z_min},
     .upper = {ctx.psi_max, ctx.z_max},
-    .cells = {cells_x[0], cells_x[1],},
+    .cells = {cells_x[0], cells_x[1]},
     .poly_order = ctx.poly_order,
     .basis_type = app_args.basis_type,
 
@@ -791,25 +1020,21 @@ main(int argc, char **argv)
         .is_verbose = true,
         .efit_info = efit_inp,
         .tok_grid_info = grid_inp,
-        // The app derives the core twist-shift from this numerical geometry.
         .has_LCFS = true,
         .x_LCFS = ctx.psi_LCFS, // Location of last closed flux surface.
       },
 
+    .num_periodic_dir = 0,
+    .periodic_dirs = {},
+
+    .num_species = 2,
     .species = {elc, ion},
 
     .field = field,
 
     .parallelism =
-      {
-        .use_gpu = app_args.use_gpu,
-        .cuts = {app_args.cuts[0], app_args.cuts[1]},
-        .comm = comm,
-      },
+      {.use_gpu = app_args.use_gpu, .cuts = {app_args.cuts[0], app_args.cuts[1]}, .comm = comm},
   };
-
-  // Set app output name from the executable name (argv[0]).
-  snprintf(app_inp.name, sizeof(app_inp.name), "%s", app_args.app_name);
 
   struct gkyl_gyrokinetic_run_inp run_inp = {
     .app_inp = app_inp,
