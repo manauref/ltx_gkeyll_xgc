@@ -4,7 +4,6 @@
 #include <string.h>
 
 #include <gkyl_alloc.h>
-#include <gkyl_array_rio.h>
 #include <gkyl_const.h>
 #include <gkyl_eqn_type.h>
 #include <gkyl_fem_poisson_bctype.h>
@@ -14,10 +13,6 @@
 #include <gkyl_tok_geo.h>
 
 #include <rt_arg_parse.h>
-
-// Ported to ixptfmmain-nmc3. Run from a directory containing LTX_103955_04.eqdsk.
-// Default: import the base frame 14 and its inverse total Jacobian.
-// Use -o analytic for a fresh analytic start; -r N restarts this branch output.
 
 // Define the context of the simulation. This is basically all the globals
 struct gk_ltx_ctx {
@@ -633,42 +628,6 @@ create_ctx(void)
   return ctx;
 }
 
-/**
- * Check donor dimensions, resolution, extents, and component storage before import.
- *
- * @param path Donor Gkeyll file path.
- * @param ndim Expected number of dimensions.
- * @param cells Expected cell counts.
- * @param lower Expected lower bounds.
- * @param upper Expected upper bounds.
- * @param ncomp Expected number of double components per cell.
- * @return True if the header matches the requested grid.
- */
-static bool
-check_donor_grid(
-  const char *path, int ndim, const int *cells, const double *lower, const double *upper, int ncomp
-)
-{
-  struct gkyl_rect_grid grid;
-  struct gkyl_array_header_info header = {0};
-  enum gkyl_array_rio_status status = gkyl_grid_sub_array_header_read(&grid, &header, path);
-  bool valid = status == GKYL_ARRAY_RIO_SUCCESS;
-  if (valid) {
-    valid = grid.ndim == ndim && header.etype == GKYL_DOUBLE &&
-            header.esznc == ncomp * sizeof(double);
-    for (int d = 0; valid && d < ndim; d++) {
-      double tol = 1e-10 * (upper[d] - lower[d]);
-      valid = grid.cells[d] == cells[d] && fabs(grid.lower[d] - lower[d]) <= tol &&
-              fabs(grid.upper[d] - upper[d]) <= tol;
-    }
-  }
-  gkyl_array_header_info_release(&header);
-  if (!valid) {
-    fprintf(stderr, "Donor header/grid does not match this input: %s\n", path);
-  }
-  return valid;
-}
-
 int
 main(int argc, char **argv)
 {
@@ -685,30 +644,18 @@ main(int argc, char **argv)
     gkyl_mem_debug_set(true);
   }
 
-  bool analytic_start = strcmp(app_args.opt_args, "analytic") == 0;
   int exit_code = EXIT_FAILURE;
-  if (app_args.opt_args[0] && !analytic_start) {
-    fprintf(stderr, "Only -o analytic is supported. Omit -o to import base frame 14.\n");
-    goto finalize;
-  }
   if (app_args.basis_type != GKYL_BASIS_MODAL_SERENDIPITY || app_args.cuts[0] != 1 ||
       app_args.cuts[1] < 1) {
     fprintf(stderr, "Use the serendipity basis and parallel decomposition only (-d N).\n");
     goto finalize;
   }
-  const char *required_files[] = {
-    "LTX_103955_04.eqdsk", "li863mg_103955_04-base-elc_14.gkyl",
-    "li863mg_103955_04-base-ion_14.gkyl", "li863mg_103955_04-base-jacobtot_inv.gkyl"
-  };
-  int num_required = analytic_start || app_args.is_restart ? 1 : 4;
-  for (int i = 0; i < num_required; i++) {
-    FILE *input = fopen(required_files[i], "rb");
-    if (!input) {
-      fprintf(stderr, "Required input is missing or unreadable: %s\n", required_files[i]);
-      goto finalize;
-    }
-    fclose(input);
+  FILE *input = fopen("LTX_103955_04.eqdsk", "rb");
+  if (!input) {
+    fprintf(stderr, "Required input is missing or unreadable: LTX_103955_04.eqdsk\n");
+    goto finalize;
   }
+  fclose(input);
 
   struct gk_ltx_ctx ctx = create_ctx(); // Context for init functions.
 
@@ -726,33 +673,6 @@ main(int argc, char **argv)
     );
     goto finalize;
   }
-  // Old frame-14 donors use 16x16x12x8 and this same velocity mapping.
-  if (!analytic_start && !app_args.is_restart &&
-      (cells_x[0] != 16 || cells_x[1] != 16 || cells_v[0] != 12 || cells_v[1] != 8)) {
-    fprintf(stderr, "Frame-14 import requires the original 16x16x12x8 grid.\n");
-    goto finalize;
-  }
-
-  if (!analytic_start && !app_args.is_restart) {
-    int donor_cells[] = {cells_x[0], cells_x[1], cells_v[0], cells_v[1]};
-    double donor_lower[] = {ctx.psi_min, ctx.z_min, ctx.vpar_min_elc_c, ctx.mu_min_elc_c};
-    double donor_upper[] = {ctx.psi_max, ctx.z_max, ctx.vpar_max_elc_c, ctx.mu_max_elc_c};
-    struct gkyl_basis phase_basis, conf_basis;
-    gkyl_cart_modal_gkhybrid(&phase_basis, ctx.cdim, ctx.vdim);
-    gkyl_cart_modal_serendip(&conf_basis, ctx.cdim, ctx.poly_order);
-    if (!check_donor_grid(
-          required_files[1], 4, donor_cells, donor_lower, donor_upper, phase_basis.num_basis
-        ) ||
-        !check_donor_grid(
-          required_files[2], 4, donor_cells, donor_lower, donor_upper, phase_basis.num_basis
-        ) ||
-        !check_donor_grid(
-          required_files[3], 2, donor_cells, donor_lower, donor_upper, conf_basis.num_basis
-        )) {
-      goto finalize;
-    }
-  }
-
   // Construct communicator for use in app.
   struct gkyl_comm *comm = gkyl_gyrokinetic_comms_new(app_args.use_mpi, app_args.use_gpu, stderr);
 
@@ -780,11 +700,15 @@ main(int argc, char **argv)
 
     .polarization_density = ctx.n0,
 
-    .init_from_file =
+    .projection =
       {
-        .type = GKYL_IC_IMPORT_F,
-        .file_name = "./li863mg_103955_04-base-elc_14.gkyl",
-        .jacobtot_inv_file_name = "li863mg_103955_04-base-jacobtot_inv.gkyl",
+        .proj_id = GKYL_PROJ_MAXWELLIAN_PRIM,
+        .ctx_density = &ctx,
+        .density = density_init,
+        .ctx_upar = &ctx,
+        .upar = upar_init,
+        .ctx_temp = &ctx,
+        .temp = temp_init_elc,
       },
 
     .collisionless = {.type = GKYL_GK_COLLISIONLESS_ES},
@@ -830,15 +754,17 @@ main(int argc, char **argv)
       },
 
     .bcs =
-      {{.dir = 0, .edge = GKYL_LOWER_EDGE, .type = GKYL_BC_GK_SPECIES_ABSORB},
-       {
-         .dir = 0,
-         .edge = GKYL_UPPER_EDGE,
-         .type = GKYL_BC_GK_SPECIES_FIXED_FUNC,
-         .projection = elc_bcx_lo,
-       },
-       {.dir = 1, .edge = GKYL_LOWER_EDGE, .type = GKYL_BC_GK_SPECIES_SHEATH_CONDUCTING},
-       {.dir = 1, .edge = GKYL_UPPER_EDGE, .type = GKYL_BC_GK_SPECIES_SHEATH_CONDUCTING}},
+      {
+        {.dir = 0, .edge = GKYL_LOWER_EDGE, .type = GKYL_BC_GK_SPECIES_ABSORB},
+        {
+          .dir = 0,
+          .edge = GKYL_UPPER_EDGE,
+          .type = GKYL_BC_GK_SPECIES_FIXED_FUNC,
+          .projection = elc_bcx_lo,
+        },
+        {.dir = 1, .edge = GKYL_LOWER_EDGE, .type = GKYL_BC_GK_SPECIES_SHEATH_CONDUCTING},
+        {.dir = 1, .edge = GKYL_UPPER_EDGE, .type = GKYL_BC_GK_SPECIES_SHEATH_CONDUCTING},
+      },
 
     .num_diag_moments = 4,
     .diag_moments =
@@ -869,11 +795,15 @@ main(int argc, char **argv)
 
     .polarization_density = ctx.n0,
 
-    .init_from_file =
+    .projection =
       {
-        .type = GKYL_IC_IMPORT_F,
-        .file_name = "./li863mg_103955_04-base-ion_14.gkyl",
-        .jacobtot_inv_file_name = "li863mg_103955_04-base-jacobtot_inv.gkyl",
+        .proj_id = GKYL_PROJ_MAXWELLIAN_PRIM,
+        .ctx_density = &ctx,
+        .density = density_init,
+        .ctx_upar = &ctx,
+        .upar = upar_init,
+        .ctx_temp = &ctx,
+        .temp = temp_init_ion,
       },
 
     .collisionless = {.type = GKYL_GK_COLLISIONLESS_ES},
@@ -919,44 +849,31 @@ main(int argc, char **argv)
       },
 
     .bcs =
-      {{.dir = 0, .edge = GKYL_LOWER_EDGE, .type = GKYL_BC_GK_SPECIES_ABSORB},
-       {
-         .dir = 0,
-         .edge = GKYL_UPPER_EDGE,
-         .type = GKYL_BC_GK_SPECIES_FIXED_FUNC,
-         .projection = ion_bcx_lo,
-       },
-       {.dir = 1, .edge = GKYL_LOWER_EDGE, .type = GKYL_BC_GK_SPECIES_SHEATH_CONDUCTING},
-       {.dir = 1, .edge = GKYL_UPPER_EDGE, .type = GKYL_BC_GK_SPECIES_SHEATH_CONDUCTING}},
+      {
+        {.dir = 0, .edge = GKYL_LOWER_EDGE, .type = GKYL_BC_GK_SPECIES_ABSORB},
+        {
+          .dir = 0,
+          .edge = GKYL_UPPER_EDGE,
+          .type = GKYL_BC_GK_SPECIES_FIXED_FUNC,
+          .projection = ion_bcx_lo,
+        },
+        {.dir = 1, .edge = GKYL_LOWER_EDGE, .type = GKYL_BC_GK_SPECIES_SHEATH_CONDUCTING},
+        {.dir = 1, .edge = GKYL_UPPER_EDGE, .type = GKYL_BC_GK_SPECIES_SHEATH_CONDUCTING},
+      },
 
     .num_diag_moments = 4,
     .diag_moments =
       {GKYL_F_MOMENT_M1, GKYL_F_MOMENT_M2PAR, GKYL_F_MOMENT_M2PERP, GKYL_F_MOMENT_BIMAXWELLIAN},
   };
 
-  // Restart reads this branch's output after app construction; it must not load old donors.
-  if (analytic_start || app_args.is_restart) {
-    elc.init_from_file.type = GKYL_IC_IMPORT_NONE;
-    ion.init_from_file.type = GKYL_IC_IMPORT_NONE;
-    elc.projection = (struct gkyl_gyrokinetic_projection){
-      .proj_id = GKYL_PROJ_MAXWELLIAN_PRIM,
-      .ctx_density = &ctx,
-      .density = density_init,
-      .ctx_upar = &ctx,
-      .upar = upar_init,
-      .ctx_temp = &ctx,
-      .temp = temp_init_elc,
-    };
-    ion.projection = elc.projection;
-    ion.projection.temp = temp_init_ion;
-  }
-
   // Field.
   struct gkyl_gyrokinetic_field field = {
     .gkfield_id = GKYL_GK_FIELD_ES,
     .poisson_bcs =
-      {{.dir = 0, .edge = GKYL_LOWER_EDGE, .type = GKYL_BC_GK_FIELD_DIRICHLET, .value = {0.0}},
-       {.dir = 0, .edge = GKYL_UPPER_EDGE, .type = GKYL_BC_GK_FIELD_DIRICHLET, .value = {0.0}}},
+      {
+        {.dir = 0, .edge = GKYL_LOWER_EDGE, .type = GKYL_BC_GK_FIELD_DIRICHLET, .value = {0.0}},
+        {.dir = 0, .edge = GKYL_UPPER_EDGE, .type = GKYL_BC_GK_FIELD_DIRICHLET, .value = {0.0}},
+      },
   };
 
   struct gkyl_efit_inp efit_inp = {
@@ -984,7 +901,8 @@ main(int argc, char **argv)
   };
 
   struct gkyl_tok_geo *tok_geo = gkyl_tok_geo_new(&efit_inp, &grid_inp);
-  // Standalone root queries need the same search bounds as the map builder.
+  // Find the LCFS coordinates at the IMP so we can force the plate shapes
+  // to match it. Standalone root queries need the same search bounds as the map builder.
   tok_geo->rmin = grid_inp.rmin;
   tok_geo->rmax = grid_inp.rmax;
   double roots[4], dRdZ[4], dR[4], dZ[4];
