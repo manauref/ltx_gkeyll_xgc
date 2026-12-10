@@ -9,8 +9,6 @@
 
 import numpy as np
 import postgkyl as pg
-import click #[ For using pgkyl commands.
-from postgkyl.pgkyl import cli #[ For using pgkyl commands.
 import matplotlib.pyplot as plt
 import matplotlib.colors as colors
 import sys #[ For error exit.
@@ -105,9 +103,10 @@ poly_order, basis_type = 1, 'ms' #[ Polynomial order and type of basis.
 
 def get_interp_data_c2p(data_file, porder, basis, comp_in, c2p_file):
   #[ Get interpolated data using the c2p coordinate transformation when interpolating.
-  pg_data = pg.GData(data_file, mapc2p_name=c2p_file)
-  pg_interp = pg.GInterpModal(pg_data, porder, basis)
-  x_out, data_out = pg_interp.interpolate(comp_in)
+  basis_names = {'ms': 'serendipity', 'mt': 'tensor'}
+  pg_data = pg.load(data_file, poly_order=porder, basis_type=basis_names[basis], value_form='modal')
+  pg_interp = pg_data.interpolate().select(comp=comp_in).map(c2p_file)
+  x_out, data_out = pg_interp.grid, pg_interp.values
   for i in range(len(x_out)):
     x_out[i] = np.squeeze(x_out[i])
   # end
@@ -204,42 +203,32 @@ if plot_grid_RZ:
 
   fig_file_name_root = lcu.li863_prefix+'grid_RZ'
 
-  #[ Create a click context (needed to call pgkyl command).
-  ctx = click.core.Context(cli)
-  ctx.obj = {}
-  ctx.obj["data"] = pg.commands.DataSpace()
-  ctx.obj["verbose"] = False
-
-  ctx.invoke(pg.commands.gk_nodes, name=sim_name, path=data_dir, wall_file=wall_coords,
+  fig_h = pg.gk.nodes(name=sim_name, path=data_dir, wall_file=wall_coords,
     psi_file=psi_pol, contour=psi_contour, cnlevels=psi_contour_num_levels, no_show=True)
 
-  #[ Nodes data.
-  nodes = ctx.obj["data"].get_dataset(tag="nodes",idx=0)
-  nodes_majorR = nodes.get_grid()
-  nodes_vertZ = nodes.get_values()
+  #[ Read the same geometry used by the node diagnostic for HDF5 export.
+  from postgkyl.io.geometry import is_geo_mapc2p
+  nodes_file = data_dir+sim_name+'-geo_corn_nodes.gkyl'
+  nodes = pg.load(nodes_file)
+  nodes_majorR, nodes_vertZ = pg.gk.nodes_to_RZ(np.squeeze(nodes.values), is_geo_mapc2p(nodes.ctx))
+  edges_constx = np.stack((nodes_majorR, nodes_vertZ), axis=-1)
+  edges_consty = np.swapaxes(edges_constx, 0, 1)
 
-  #[ Edges data.
-  edges = ctx.obj["data"].get_dataset(tag="edges",idx=0)
-  edges_constx = edges.get_grid()
-  edges_consty = edges.get_values()
-
-  plot_h = ctx.obj["plot_handles"]
   #[ Resize figure:
-  fig_h = plot_h["figure"]
   fig_width, fig_height = fig_h.get_size_inches() #[ In inches.
   fig_h.set_size_inches(fig_width*0.85, fig_height*0.9)
   #[ Resize axis:
-  ax_h = plot_h["axis"]
+  ax_h = fig_h.axes[0]
   ax_h.set_aspect('equal')
   ax_pos = ax_h.get_position().bounds
   ax_h.set_position([ax_pos[0]+0.06, ax_pos[1]-0.02, ax_pos[2]*1.05, ax_pos[3]*1.05])
   #[ Remove psi colorbar.
   if psi_pol:
-    plot_h["psi_colorbar"].remove()
-    #[ Node data.
-    psi = ctx.obj["data"].get_dataset(tag="psi",idx=0)
-    psi_coords = psi.get_grid()
-    psi_values = psi.get_values()
+    if len(fig_h.axes) > 1:
+      fig_h.axes[1].remove()
+    psi = pg.load(psi_pol, poly_order=2, basis_type='tensor', value_form='modal').interpolate()
+    psi_coords = psi.grid
+    psi_values = np.squeeze(psi.values)
   # end
 
   if out_figure_file:

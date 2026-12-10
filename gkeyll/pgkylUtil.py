@@ -55,6 +55,19 @@ import errno
 import shutil
 import itertools as itt
 
+# ADIOS .bp helpers below are retained for legacy callers. Postgkyl 2.0
+# supports the .gkyl paths migrated here, but does not read or write .bp.
+def _load_dg(dataFile, polyOrder, basisType, **selectors):
+  bases = {'ms': ('serendipity', 'modal'),
+           'ns': ('serendipity', 'nodal'),
+           'mt': ('tensor', 'modal'),
+           'nt': ('tensor', 'nodal')}
+  if basisType not in bases:
+    raise ValueError('Unsupported legacy basis type: '+str(basisType))
+  basis, form = bases[basisType]
+  return pg.load(dataFile, poly_order=polyOrder, basis_type=basis,
+                 value_form=form, **selectors)
+
 sqrt2    = np.sqrt(2.0)
 rsqrt2   = np.sqrt(2.0)/2.0
 rsqrt2Cu = 1.0/np.sqrt(2.0**3)
@@ -112,6 +125,8 @@ def getAttribute(dataFile, attrName):
 
 #.Extract the number of cells of the grid this data is defined on.
 def getNumCells(dataFile):
+  if dataFile.endswith('.gkyl'):
+    return np.atleast_1d(pg.load(dataFile).get_num_cells())
   hF     = ad.open(dataFile, 'rra')
   nCells = hF.read_attribute('numCells')
   hF.close()
@@ -122,6 +137,8 @@ def getNumCells(dataFile):
 #.Extract the polynomial order of the basis. Does not work with older
 #.Gkeyll data files, or g1-style data files that do not save this info. 
 def getPolyOrder(dataFile):
+  if dataFile.endswith('.gkyl'):
+    return pg.load(dataFile).ctx['poly_order']
   hF     = ad.open(dataFile, 'rra')
   pOrder = hF.read_attribute('polyOrder')
   hF.close()
@@ -130,6 +147,9 @@ def getPolyOrder(dataFile):
 #.Extract the basis type. Does not work with older Gkeyll data 
 #.files, or g1-style data files that do not save this info. 
 def getBasisType(dataFile):
+  if dataFile.endswith('.gkyl'):
+    basis = pg.load(dataFile).ctx['basis_type']
+    return {'serendipity': 'Ser', 'tensor': 'Tensor'}[basis]
   hF        = ad.open(dataFile, 'rra')
   basisName = hF.read_attribute_string('basisType')[0]
   hF.close()
@@ -141,6 +161,9 @@ def getBasisType(dataFile):
 
 #.Extract the lower bounds of the grid the data in a Gkeyll file is defined on.
 def getLowerBounds(dataFile):
+  if dataFile.endswith('.gkyl'):
+    data = pg.load(dataFile)
+    return np.array([axis[0] for axis in data.grid])
   hF    = ad.open(dataFile, 'rra')
   lower = hF.read_attribute('lowerBounds')
   hF.close()
@@ -150,6 +173,9 @@ def getLowerBounds(dataFile):
 
 #.Extract the upper bounds of the grid the data in a Gkeyll file is defined on.
 def getUpperBounds(dataFile):
+  if dataFile.endswith('.gkyl'):
+    data = pg.load(dataFile)
+    return np.array([axis[-1] for axis in data.grid])
   hF    = ad.open(dataFile, 'rra')
   upper = hF.read_attribute('upperBounds')
   hF.close()
@@ -159,6 +185,8 @@ def getUpperBounds(dataFile):
 
 #.Determine the type of grid this file is associated with.
 def getGridType(dataFile):
+  if dataFile.endswith('.gkyl'):
+    return pg.load(dataFile).get_grid_type()
   hF       = ad.open(dataFile, 'rra')
   gridType = hF.read_attribute_string('type')[0]
   hF.close()
@@ -177,6 +205,8 @@ def getGridFileName(dataFile):
 
 #.Read the time variable in file..........................#
 def getTime(dataFile):
+  if dataFile.endswith('.gkyl'):
+    return pg.load(dataFile).ctx['time']
   hF      = ad.open(dataFile, 'rra')
   timeOut = hF.read('time')
   hF.close()
@@ -185,7 +215,7 @@ def getTime(dataFile):
 #.Obtain the true grid (not for interpolated data)..........#
 def getRawGrid(dataFile,**opKey):
   #.Read grid parameters from file, and build grid with pgkyl.
-  pgData = pg.GData(dataFile)     #.Read data with pgkyl.
+  pgData = pg.load(dataFile)     #.Read data with pgkyl.
   dimOut = pgData.get_num_dims()
   xNodal = pgData.get_grid()
   
@@ -224,19 +254,9 @@ def getGrid(dataFile,polyOrder,basisType,**opKey):
     vName = opKey['varName']
 
   #.Read grid parameters from file, and build grid with pgkyl.
-  pgData = pg.GData(dataFile,var_name=vName)                       #.Read data with pgkyl.
-  if 'numInterp' in opKey:
-    if basisType=='ms':
-      pgInterp = pg.GInterpModal(pgData, polyOrder, basisType, opKey['numInterp'])    #.Interpolate data.
-    elif basisType == 'ns':
-      pgInterp = pg.GInterpNodal(pgData, polyOrder, basisType, opKey['numInterp'])    #.Interpolate data.
-  else:
-    if basisType=='ms':
-      pgInterp = pg.GInterpModal(pgData, polyOrder, basisType)    #.Interpolate data.
-    elif basisType == 'ns':
-      pgInterp = pg.GInterpNodal(pgData, polyOrder, basisType)    #.Interpolate data.
-
-  xNodal, dataInterp = pgInterp.interpolate()
+  pgData = _load_dg(dataFile, polyOrder, basisType)
+  pgInterp = pgData.interpolate(num_interp=opKey.get('numInterp'))
+  xNodal, dataInterp = pgInterp.grid, pgInterp.values
   dimOut             = len(xNodal)			    #.Number of dimensions in data.
 
   #.If desired, output cell center values of grid coordinates instead of nodal coordinates.
@@ -266,7 +286,7 @@ def getGrid(dataFile,polyOrder,basisType,**opKey):
 
 #.Obtain raw DG data.....................................#
 def getRawData(dataFile):
-  pgData  = pg.GData(dataFile)     #.Read data with pgkyl.
+  pgData  = pg.load(dataFile)     #.Read data with pgkyl.
   dataOut = pgData.get_values()
   return dataOut
 
@@ -274,7 +294,7 @@ def getRawData(dataFile):
 
 #.Read data and time stamps from a DynVector..............#
 def readDynVector(dataFile):
-  pgData = pg.GData(dataFile)  #.Read data with pgkyl.
+  pgData = pg.load(dataFile)  #.Read data with pgkyl.
   time   = pgData.get_grid()    #.Time of the simulation.
   val    = pgData.get_values()
   return np.squeeze(time), np.squeeze(val)
@@ -412,21 +432,12 @@ def getInterpData(dataFile,polyOrder,basisType,**opKey):
   if 'varName' in opKey:
     vName = opKey['varName']
 
-  pgData = pg.GData(dataFile, z0=zs["z0"], z1=zs["z1"], z2=zs["z2"], z3=zs["z3"], z4=zs["z4"], z5=zs["z5"], var_name=vName)
-  if 'numInterp' in opKey:
-    if basisType=='ms':
-      pgInterp       = pg.GInterpModal(pgData, polyOrder, basisType, opKey['numInterp'])    #.Interpolate data.
-    elif basisType == 'ns':
-      pgInterp       = pg.GInterpNodal(pgData, polyOrder, basisType, opKey['numInterp'])    #.Interpolate data.
-  else:
-    if basisType=='ms':
-      pgInterp       = pg.GInterpModal(pgData, polyOrder, basisType)    #.Interpolate data.
-    elif basisType == 'ns':
-      pgInterp       = pg.GInterpNodal(pgData, polyOrder, basisType)    #.Interpolate data.
+  pgData = _load_dg(dataFile, polyOrder, basisType,
+                    **{k: v for k, v in zs.items() if v is not None})
+  pgInterp = pgData.interpolate(num_interp=opKey.get('numInterp'))
   if 'comp' in opKey:
-    xOut, dataOut = pgInterp.interpolate(opKey['comp'])
-  else:
-    xOut, dataOut = pgInterp.interpolate()
+    pgInterp = pgInterp.select(comp=opKey['comp'])
+  dataOut = pgInterp.values
 
   return dataOut
 
@@ -434,8 +445,8 @@ def getInterpData(dataFile,polyOrder,basisType,**opKey):
 def getTimeStamps(dataFileRoot,fileExt,frameI,frameF):
   timesOut = np.zeros(frameF-frameI+1)
   for i in range(frameI, frameF+1):
-    pgData = pg.GData(dataFileRoot+str(i)+'.'+fileExt)
-    timesOut[i] = pgData.ctx['time']
+    pgData = pg.load(dataFileRoot+str(i)+'.'+fileExt)
+    timesOut[i-frameI] = pgData.ctx['time']
   return timesOut
 
 #.........................................................#
@@ -573,7 +584,7 @@ nodesTensor2x = [ [[-1,-1],[1,-1],[-1,1],[1,1]], \
 
 #.Read Gkeyll CartField as FEM data.
 def getRawDataFEM(dataFile):
-  pgData        = pg.GData(dataFile)     #.Read data with pgkyl.
+  pgData        = pg.load(dataFile)     #.Read data with pgkyl.
   cartFieldData = pgData.get_values()
 
   basisType = getBasisType(dataFile)
